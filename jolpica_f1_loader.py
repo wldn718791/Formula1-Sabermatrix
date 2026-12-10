@@ -116,8 +116,8 @@ def parse_lap_time_str(time_str: str | None) -> float:
 def _fetch_json_with_retry(
     url: str,
     timeout: int = 20,
-    max_retries: int = 5,
-    base_delay: float = 2.5,
+    max_retries: int = 6,
+    base_delay: float = 3.0,
 ) -> dict[str, Any]:
     """Jolpica API 레이트 리밋(429) 및 일시적 오류에 대응하는 HTTP GET 헬퍼입니다."""
     req = urllib.request.Request(
@@ -131,7 +131,7 @@ def _fetch_json_with_retry(
         except urllib.error.HTTPError as exc:
             if exc.code == 429 and attempt < max_retries - 1:
                 retry_after = exc.headers.get("Retry-After")
-                wait_sec = min(30.0, float(retry_after)) if retry_after else min(30.0, base_delay * (2**attempt))
+                wait_sec = min(45.0, float(retry_after)) if retry_after else min(45.0, base_delay * (2**attempt))
                 time.sleep(wait_sec)
                 continue
             raise
@@ -148,7 +148,7 @@ def _fetch_paginated_races(
     endpoint: str,
     list_key: str,
     page_limit: int = 100,
-    pause_seconds: float = 0.75,
+    pause_seconds: float = 0.90,
 ) -> list[dict[str, Any]]:
     """단일 시즌의 results 또는 qualifying 엔드포인트를 페이지네이션으로 모두 수집합니다."""
     races_by_round: dict[str, dict[str, Any]] = {}
@@ -184,7 +184,7 @@ def _fetch_paginated_races(
 def fetch_season_races(
     season: int,
     page_limit: int = 100,
-    pause_seconds: float = 0.75,
+    pause_seconds: float = 0.90,
 ) -> list[dict[str, Any]]:
     """단일 시즌의 모든 그랑프리 결승 결과를 수집합니다."""
     return _fetch_paginated_races(season, "results", "Results", page_limit, pause_seconds)
@@ -193,7 +193,7 @@ def fetch_season_races(
 def fetch_season_qualifying(
     season: int,
     page_limit: int = 100,
-    pause_seconds: float = 0.75,
+    pause_seconds: float = 0.90,
 ) -> list[dict[str, Any]]:
     """단일 시즌의 모든 그랑프리 예선(Q1/Q2/Q3) 결과를 수집합니다."""
     return _fetch_paginated_races(season, "qualifying", "QualifyingResults", page_limit, pause_seconds)
@@ -357,13 +357,27 @@ def races_to_multilevel_df(
             df.loc[grp.index, "race_pace_sec_adv"] = (med_sec - est_avg).clip(-3.5, 3.5).round(4)
 
     if quali_df is not None and not quali_df.empty:
-        merge_key = "driver_id" if "driver_id" in quali_df.columns else "driver"
-        df = df.merge(
-            quali_df[["race_id", merge_key, "best_quali_sec", "adj_quali_sec", "quali_pace_pct"]],
-            on=["race_id", merge_key],
-            how="left",
-        )
+        df = merge_qualifying_into_df(df, quali_df)
     return df
+
+
+def merge_qualifying_into_df(df: pd.DataFrame, quali_df: pd.DataFrame) -> pd.DataFrame:
+    """기존 레이스 결과 DataFrame에 퀄리(Q1/Q2/Q3) 페이스 컬럼을 안전하게 병합(또는 갱신)합니다."""
+    if df.empty or quali_df is None or quali_df.empty:
+        return df
+    out = df.drop(columns=[c for c in ("best_quali_sec", "adj_quali_sec", "quali_pace_pct") if c in df.columns]).copy()
+    merge_key = "driver_id" if ("driver_id" in quali_df.columns and "driver_id" in out.columns) else "driver"
+    q_sub = (
+        quali_df[["race_id", merge_key, "best_quali_sec", "adj_quali_sec", "quali_pace_pct"]]
+        .drop_duplicates(subset=["race_id", merge_key], keep="last")
+    )
+    return out.merge(q_sub, on=["race_id", merge_key], how="left")
+
+
+def fetch_season_qualifying_df(season: int) -> pd.DataFrame:
+    """단일 시즌의 퀄리(Q1/Q2/Q3) 데이터만 경량으로 수집해 DataFrame으로 반환합니다."""
+    quali_races = fetch_season_qualifying(season)
+    return qualifying_races_to_df(quali_races) if quali_races else pd.DataFrame()
 
 
 def fetch_recent_seasons_df(
@@ -377,10 +391,12 @@ def fetch_recent_seasons_df(
     for season in seasons:
         all_races.extend(fetch_season_races(season))
         if include_qualifying:
-            time.sleep(0.8)
+            time.sleep(1.5)
             try:
                 all_quali.extend(fetch_season_qualifying(season))
             except Exception as exc:
+                if "429" in str(exc) or "rate" in str(exc).lower():
+                    raise
                 print(f"[경고] {season} 시즌 Jolpica 예선 수집 건너뜀: {exc}")
 
     quali_df = qualifying_races_to_df(all_quali) if all_quali else None

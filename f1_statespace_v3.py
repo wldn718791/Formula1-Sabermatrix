@@ -102,7 +102,9 @@ def fit_statespace_pace(
     # '현재 폼(half_life_years 지정)'에서는 연도 간 Random-Walk 결합을 약화(당해 시즌 폼 집중)하고
     # 최근 2년 외 과거 시즌의 전이 영향을 반감기(0.5^age)로 감쇠합니다.
     w = np.ones(n_obs, dtype=float)
-    eff_lambda_rw = lambda_rw * 0.35 if (half_life_years is not None and half_life_years > 0) else lambda_rw * 1.6
+    # '현재 폼'에서는 전년도/루키 시절 관성을 대폭 줄여(0.16x) 당해 시즌 성장·부진이 즉시 반영되게 하고,
+    # '커리어 평가'에서는 다년 연속성을 충분히 살립니다(1.35x).
+    eff_lambda_rw = lambda_rw * 0.16 if (half_life_years is not None and half_life_years > 0) else lambda_rw * 1.35
 
     # 페널티 행렬 P 구성:
     # (1) 드라이버×시즌: 약한 앵커(lambda_anchor) + 연속 시즌 Random-Walk 스무딩(lambda_rw)
@@ -125,8 +127,9 @@ def fit_statespace_pace(
             yr_prev, i_prev = seq[k - 1]
             yr_curr, i_curr = seq[k]
             gap = max(1, yr_curr - yr_prev)
-            # 공백 시즌(복귀)이 길수록 연결 강도를 1/gap로 완화 (예: 슈마허 2006->2010)
-            rw_w = eff_lambda_rw / float(gap)
+            # 1년 이상 공백 후 복귀(gap >= 2, 예: 페레스·보타스 2024->2026)는 과거 커리어 후광 상속을
+            # 차단하기 위해 연결 강도를 1/(3 * gap^2)로 강하게 감쇠합니다.
+            rw_w = eff_lambda_rw if gap == 1 else (eff_lambda_rw / float(3.0 * (gap ** 2)))
             P[i_prev, i_prev] += rw_w
             P[i_curr, i_curr] += rw_w
             P[i_prev, i_curr] -= rw_w

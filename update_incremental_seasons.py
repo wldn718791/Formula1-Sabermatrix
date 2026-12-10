@@ -9,8 +9,8 @@ Pole2Stat v3 시즌별 아카이브 + 증분 업데이트 스크립트 (2006~202
 안전 백필 설계:
 - Jolpica API 레이트 리밋(429)을 피하기 위해 한 번 실행당 최대 `--max-refresh-seasons`(기본 5시즌)만
   과거 시즌을 재수집하고, 나머지 시즌은 기존 `data/seasons/raw_YYYY.csv`를 그대로 유지합니다.
-- 구형 CSV(`race_pace_sec_adv` 미포함)가 섞여 있어도 `f1_statespace_v3.py`가 행 단위 폴백을
-  적용하므로 단 한 시즌도 누락되지 않습니다.
+- 레이스 랩타임(`race_pace_sec_adv`)은 이미 있고 퀄리(`quali_pace_pct`)만 빠진 시즌은
+  결승 API를 다시 호출하지 않고 **퀄리 엔드포인트만 경량 수집**해 기존 CSV에 병합합니다.
 """
 
 from __future__ import annotations
@@ -24,12 +24,64 @@ import pandas as pd
 
 from f1_statespace_v3 import build_v3_rankings, generate_v3_demo
 from fastf1_enricher import enrich_jolpica_with_fastf1
-from jolpica_f1_loader import fetch_recent_seasons_df
+from jolpica_f1_loader import (
+    fetch_recent_seasons_df,
+    fetch_season_qualifying_df,
+    merge_qualifying_into_df,
+)
 from run_f1_sabermetrics_pipeline import attach_salary_efficiency
 
 
 def _has_v3_race_pace(df: pd.DataFrame) -> bool:
     return "race_pace_sec_adv" in df.columns and df["race_pace_sec_adv"].notna().sum() >= 5
+
+
+def _has_v3_quali_pace(df: pd.DataFrame) -> bool:
+    if df.empty or "quali_pace_pct" not in df.columns:
+        return False
+    min_required = max(5, int(len(df) * 0.40))
+    return int(df["quali_pace_pct"].notna().sum()) >= min_required
+
+
+def _preserve_cached_qualifying(new_df: pd.DataFrame, cached_df: pd.DataFrame) -> pd.DataFrame:
+    """새 수집 결과에 퀄리 컬럼이 빠졌는데 기존 캐시에는 있으면 기존 퀄리 랩타임을 보존합니다."""
+    if _has_v3_quali_pace(new_df) or not _has_v3_quali_pace(cached_df):
+        return new_df
+    q_cols = [c for c in ("best_quali_sec", "adj_quali_sec", "quali_pace_pct") if c in cached_df.columns]
+    merge_key = "driver_id" if ("driver_id" in cached_df.columns and "driver_id" in new_df.columns) else "driver"
+    q_sub = (
+        cached_df[["race_id", merge_key] + q_cols]
+        .dropna(subset=["quali_pace_pct"])
+        .drop_duplicates(subset=["race_id", merge_key], keep="last")
+    )
+    if q_sub.empty:
+        return new_df
+    out = new_df.drop(columns=[c for c in q_cols if c in new_df.columns]).copy()
+    return out.merge(q_sub, on=["race_id", merge_key], how="left")
+
+
+def _backfill_qualifying_only(
+    season: int,
+    seasons_dir: Path,
+    cached_df: pd.DataFrame,
+) -> tuple[pd.DataFrame, bool]:
+    """레이스 랩타임은 이미 있고 퀄리(ΔQ)만 누락된 시즌에 대해 퀄리 엔드포인트만 경량 수집해 병합합니다."""
+    season_path = seasons_dir / f"raw_{season}.csv"
+    print(f"[퀄리 백필] {season} 시즌 Jolpica 퀄리(Q1/Q2/Q3)만 경량 수집 중...")
+    q_df = fetch_season_qualifying_df(season)
+    if q_df.empty:
+        print(f"[경고] {season} 시즌 퀄리 응답이 비어 있어 기존 캐시를 유지합니다.")
+        return cached_df, False
+
+    merged = merge_qualifying_into_df(cached_df, q_df)
+    if _has_v3_quali_pace(merged):
+        merged.to_csv(season_path, index=False)
+        n_q = int(merged["quali_pace_pct"].notna().sum())
+        print(f"[저장] {season} 시즌 퀄리 백필 완료 ({n_q}/{len(merged)}행) -> {season_path}")
+        return merged, True
+
+    print(f"[경고] {season} 시즌 퀄리 병합 후 유효 행이 부족해 기존 캐시를 유지합니다.")
+    return cached_df, False
 
 
 def _load_or_fetch_season(
@@ -51,6 +103,8 @@ def _load_or_fetch_season(
     df = fetch_recent_seasons_df([season], include_qualifying=True)
     if df.empty:
         return cached_df, False
+
+    df = _preserve_cached_qualifying(df, cached_df)
 
     if not skip_fastf1 and season >= 2018:
         df = enrich_jolpica_with_fastf1(
@@ -119,6 +173,7 @@ def update_incremental(
     salaries_path = out_dir / "salaries.csv"
 
     v3_ready_count = 0
+    v3_quali_ready_count = 0
     total_target_seasons = active_season - start_year + 1
 
     if use_demo:
@@ -127,6 +182,7 @@ def update_incremental(
         combined["driver_nationality"] = ""
         combined["car_number"] = ""
         v3_ready_count = int(combined["season"].nunique())
+        v3_quali_ready_count = v3_ready_count
         total_target_seasons = v3_ready_count
     else:
         frames: list[pd.DataFrame] = []
@@ -139,34 +195,46 @@ def update_incremental(
             cached_df = pd.read_csv(season_path) if season_path.exists() else pd.DataFrame()
             is_active = yr == active_season
 
-            # 과거 시즌의 재수집 여부 결정:
-            # 1) 현재 진행 시즌(active_season)은 항상 최신화 시도
-            # 2) 파일이 없거나, v3 레이스 랩타임(race_pace_sec_adv)이 없거나, force_refresh=True일 때
-            #    이번 실행의 안전 한도(max_refresh_seasons) 내에서만 API 재수집 수행
-            needs_v3_backfill = cached_df.empty or not _has_v3_race_pace(cached_df)
+            has_race = not cached_df.empty and _has_v3_race_pace(cached_df)
+            has_quali = not cached_df.empty and _has_v3_quali_pace(cached_df)
+
+            # 과거 시즌의 재수집 모드 결정:
+            # 1) 현재 진행 시즌(active_season)은 항상 전체 최신화 시도
+            # 2) 레이스 랩타임은 이미 있고 퀄리(ΔQ)만 누락된 시즌은 '퀄리 전용 경량 백필'
+            # 3) 파일이 없거나 레이스 랩타임이 없거나 force_refresh=True면 전체 재수집
+            quali_only = False
             should_fetch = False
             if not rate_limited:
                 if is_active:
                     should_fetch = True
-                elif (force_refresh_archive or needs_v3_backfill) and archive_refreshed < max_refresh_seasons:
-                    should_fetch = True
+                elif archive_refreshed < max_refresh_seasons:
+                    if not force_refresh_archive and has_race and not has_quali:
+                        quali_only = True
+                        should_fetch = True
+                    elif force_refresh_archive or not has_race:
+                        should_fetch = True
 
             try:
-                sdf, did_fetch = _load_or_fetch_season(
-                    season=yr,
-                    seasons_dir=seasons_dir,
-                    is_active=is_active,
-                    skip_fastf1=skip_fastf1,
-                    cache_dir=cache_dir,
-                    allow_fetch=should_fetch,
-                )
+                if quali_only:
+                    sdf, did_fetch = _backfill_qualifying_only(yr, seasons_dir, cached_df)
+                else:
+                    sdf, did_fetch = _load_or_fetch_season(
+                        season=yr,
+                        seasons_dir=seasons_dir,
+                        is_active=is_active,
+                        skip_fastf1=skip_fastf1,
+                        cache_dir=cache_dir,
+                        allow_fetch=should_fetch,
+                    )
                 if did_fetch:
                     if not is_active:
                         archive_refreshed += 1
-                    time.sleep(1.2)
+                    time.sleep(1.5)
                 if not sdf.empty:
                     if _has_v3_race_pace(sdf):
                         v3_ready_count += 1
+                    if _has_v3_quali_pace(sdf):
+                        v3_quali_ready_count += 1
                     frames.append(sdf)
             except Exception as exc:
                 print(f"[경고] {yr} 시즌 수집 실패({exc}) -> 기존 캐시로 안전 폴백")
@@ -176,6 +244,8 @@ def update_incremental(
                 if not cached_df.empty:
                     if _has_v3_race_pace(cached_df):
                         v3_ready_count += 1
+                    if _has_v3_quali_pace(cached_df):
+                        v3_quali_ready_count += 1
                     frames.append(cached_df)
 
         combined = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
@@ -213,11 +283,15 @@ def update_incremental(
         "n_races": int(combined["race_id"].nunique()),
         "seasons_range": f"{seasons_done[0]}–{seasons_done[-1]}",
         "v3_laptime_seasons_ready": f"{v3_ready_count}/{total_target_seasons}",
+        "v3_quali_seasons_ready": f"{v3_quali_ready_count}/{total_target_seasons}",
     }
     (out_dir / "model_meta.json").write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print("=== Pole2Stat v3 업데이트 완료 (랩타임 동적 상태공간 엔진) ===")
-    print(f"포함 시즌: {seasons_done[0]}~{seasons_done[-1]} (총 {len(seasons_done)}개 시즌, v3 레이스 랩타임 백필: {v3_ready_count}/{total_target_seasons})")
+    print(
+        f"포함 시즌: {seasons_done[0]}~{seasons_done[-1]} "
+        f"(총 {len(seasons_done)}개 시즌 | 레이스 랩타임: {v3_ready_count}/{total_target_seasons} | 퀄리 ΔQ: {v3_quali_ready_count}/{total_target_seasons})"
+    )
     print(f"분산 분해: 레이스카 {cur_meta['car_variance_share_pct']}% | 드라이버 {cur_meta['driver_variance_share_pct']}% | 잔차 σ={cur_meta['residual_sigma_sec']}초/랩")
     print(f"저장 완료: {rankings_path} (현재 폼) & {career_path} (커리어 평가)")
     return cur_rank, car_rank
