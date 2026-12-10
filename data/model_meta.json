@@ -1,10 +1,11 @@
 {
   "engine": "v3 Dynamic State-Space Lap-Time Model",
   "half_life_years": 1.0,
-  "car_variance_share_pct": 85.9,
-  "driver_variance_share_pct": 14.1,
-  "residual_sigma_sec": 0.554,
+  "car_variance_share_pct": 85.2,
+  "driver_variance_share_pct": 14.8,
+  "residual_sigma_sec": 0.556,
   "n_races": 422,
   "seasons_range": "2006–2026",
-  "v3_laptime_seasons_ready": "21/21"
+  "v3_laptime_seasons_ready": "21/21",
+  "v3_quali_seasons_ready": "15/21"
 }
